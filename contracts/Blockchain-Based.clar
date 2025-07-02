@@ -5,6 +5,11 @@
 (define-constant err-invalid-status (err u103))
 (define-constant err-already-exists (err u104))
 (define-constant err-invalid-input (err u105))
+(define-constant err-escrow-not-found (err u200))
+(define-constant err-insufficient-balance (err u201))
+(define-constant err-escrow-already-exists (err u202))
+(define-constant err-unauthorized-release (err u203))
+(define-constant err-escrow-already-released (err u204))
 
 (define-data-var contract-id-nonce uint u0)
 
@@ -238,5 +243,95 @@
       (merge metadata { amendment-count: (+ (get amendment-count metadata) u1) })
     )
     (ok true)
+  )
+)
+
+
+
+(define-map escrow-deposits
+  { contract-id: uint }
+  {
+    depositor: principal,
+    beneficiary: principal,
+    amount: uint,
+    is-released: bool,
+    deposited-at: uint
+  }
+)
+
+(define-map depositor-balances
+  { depositor: principal }
+  { total-deposited: uint, total-released: uint }
+)
+
+(define-read-only (get-escrow-deposit (contract-id uint))
+  (map-get? escrow-deposits { contract-id: contract-id })
+)
+
+(define-read-only (get-depositor-balance (depositor principal))
+  (default-to { total-deposited: u0, total-released: u0 } 
+    (map-get? depositor-balances { depositor: depositor }))
+)
+
+(define-read-only (is-escrow-active (contract-id uint))
+  (match (get-escrow-deposit contract-id)
+    deposit (not (get is-released deposit))
+    false
+  )
+)
+
+(define-private (update-depositor-balance (depositor principal) (amount uint) (is-release bool))
+  (let ((current-balance (get-depositor-balance depositor)))
+    (if is-release
+      (map-set depositor-balances
+        { depositor: depositor }
+        (merge current-balance { total-released: (+ (get total-released current-balance) amount) })
+      )
+      (map-set depositor-balances
+        { depositor: depositor }
+        (merge current-balance { total-deposited: (+ (get total-deposited current-balance) amount) })
+      )
+    )
+  )
+)
+
+(define-public (create-escrow (contract-id uint) (beneficiary principal) (amount uint))
+  (begin
+    (asserts! (> amount u0) err-insufficient-balance)
+    (asserts! (is-none (get-escrow-deposit contract-id)) err-escrow-already-exists)
+    
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    
+    (map-set escrow-deposits
+      { contract-id: contract-id }
+      {
+        depositor: tx-sender,
+        beneficiary: beneficiary,
+        amount: amount,
+        is-released: false,
+        deposited-at: stacks-block-height
+      }
+    )
+    
+    (update-depositor-balance tx-sender amount false)
+    (ok true)
+  )
+)
+
+(define-public (release-escrow (contract-id uint))
+  (let ((deposit (unwrap! (get-escrow-deposit contract-id) err-escrow-not-found)))
+    (asserts! (not (get is-released deposit)) err-escrow-already-released)
+    (asserts! (or (is-eq tx-sender (get depositor deposit)) 
+                  (is-eq tx-sender (get beneficiary deposit))) err-unauthorized-release)
+    
+    (try! (as-contract (stx-transfer? (get amount deposit) tx-sender (get beneficiary deposit))))
+    
+    (map-set escrow-deposits
+      { contract-id: contract-id }
+      (merge deposit { is-released: true })
+    )
+    
+    (update-depositor-balance (get depositor deposit) (get amount deposit) true)
+    (ok (get amount deposit))
   )
 )
