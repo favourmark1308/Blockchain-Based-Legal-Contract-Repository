@@ -11,6 +11,13 @@
 (define-constant err-unauthorized-release (err u203))
 (define-constant err-escrow-already-released (err u204))
 
+(define-constant err-renewal-not-found (err u400))
+(define-constant err-renewal-already-exists (err u401))
+(define-constant err-invalid-renewal-terms (err u402))
+(define-constant err-renewal-window-closed (err u403))
+(define-constant err-renewal-already-processed (err u404))
+(define-constant err-contract-expired (err u405))
+
 (define-data-var contract-id-nonce uint u0)
 
 (define-map contracts
@@ -333,5 +340,126 @@
     
     (update-depositor-balance (get depositor deposit) (get amount deposit) true)
     (ok (get amount deposit))
+  )
+)
+
+(define-data-var renewal-id-nonce uint u0)
+
+(define-map contract-renewals
+  { contract-id: uint }
+  {
+    renewal-period: uint,
+    renewal-window: uint,
+    auto-renew: bool,
+    max-renewals: uint,
+    current-renewals: uint,
+    next-renewal-date: uint,
+    renewal-fee: uint,
+    is-active: bool
+  }
+)
+
+(define-map renewal-history
+  { contract-id: uint, renewal-count: uint }
+  {
+    renewed-at: uint,
+    renewed-by: principal,
+    previous-terms: (buff 32),
+    new-terms: (buff 32)
+  }
+)
+
+(define-map pending-renewals
+  { contract-id: uint }
+  {
+    initiated-by: principal,
+    proposed-terms: (buff 32),
+    proposed-at: uint,
+    status: (string-ascii 10)
+  }
+)
+
+(define-read-only (get-renewal-info (contract-id uint))
+  (map-get? contract-renewals { contract-id: contract-id })
+)
+
+(define-read-only (get-renewal-history (contract-id uint) (renewal-count uint))
+  (map-get? renewal-history { contract-id: contract-id, renewal-count: renewal-count })
+)
+
+(define-read-only (is-in-renewal-window (contract-id uint))
+  (match (get-renewal-info contract-id)
+    renewal-info
+    (and
+      (get is-active renewal-info)
+      (>= stacks-block-height (- (get next-renewal-date renewal-info) (get renewal-window renewal-info)))
+      (<= stacks-block-height (get next-renewal-date renewal-info))
+    )
+    false
+  )
+)
+
+(define-read-only (is-contract-expired (contract-id uint))
+  (match (get-renewal-info contract-id)
+    renewal-info
+    (and
+      (get is-active renewal-info)
+      (> stacks-block-height (get next-renewal-date renewal-info))
+    )
+    false
+  )
+)
+
+(define-public (setup-renewal (contract-id uint) (renewal-period uint) (renewal-window uint) (auto-renew bool) (max-renewals uint) (renewal-fee uint))
+  (begin
+    (asserts! (is-none (get-renewal-info contract-id)) err-renewal-already-exists)
+    (asserts! (> renewal-period u0) err-invalid-renewal-terms)
+    (asserts! (< renewal-window renewal-period) err-invalid-renewal-terms)
+    
+    (map-set contract-renewals
+      { contract-id: contract-id }
+      {
+        renewal-period: renewal-period,
+        renewal-window: renewal-window,
+        auto-renew: auto-renew,
+        max-renewals: max-renewals,
+        current-renewals: u0,
+        next-renewal-date: (+ stacks-block-height renewal-period),
+        renewal-fee: renewal-fee,
+        is-active: true
+      }
+    )
+    (ok contract-id)
+  )
+)
+
+(define-public (renew-contract (contract-id uint) (new-terms (buff 32)))
+  (let ((renewal-info (unwrap! (get-renewal-info contract-id) err-renewal-not-found)))
+    (asserts! (is-in-renewal-window contract-id) err-renewal-window-closed)
+    (asserts! (< (get current-renewals renewal-info) (get max-renewals renewal-info)) err-invalid-renewal-terms)
+    
+    (if (> (get renewal-fee renewal-info) u0)
+      (try! (stx-transfer? (get renewal-fee renewal-info) tx-sender (as-contract tx-sender)))
+      true
+    )
+    
+    (map-set renewal-history
+      { contract-id: contract-id, renewal-count: (+ (get current-renewals renewal-info) u1) }
+      {
+        renewed-at: stacks-block-height,
+        renewed-by: tx-sender,
+        previous-terms: 0x00,
+        new-terms: new-terms
+      }
+    )
+    
+    (map-set contract-renewals
+      { contract-id: contract-id }
+      (merge renewal-info {
+        current-renewals: (+ (get current-renewals renewal-info) u1),
+        next-renewal-date: (+ stacks-block-height (get renewal-period renewal-info))
+      })
+    )
+    (ok true)
   )
 )
