@@ -18,6 +18,14 @@
 (define-constant err-renewal-already-processed (err u404))
 (define-constant err-contract-expired (err u405))
 
+(define-constant err-dispute-not-found (err u300))
+(define-constant err-dispute-already-exists (err u301))
+(define-constant err-already-voted (err u302))
+(define-constant err-dispute-closed (err u303))
+(define-constant err-voting-period-ended (err u304))
+
+(define-data-var dispute-id-nonce uint u0)
+
 (define-data-var contract-id-nonce uint u0)
 
 (define-map contracts
@@ -461,5 +469,134 @@
       })
     )
     (ok true)
+  )
+)
+
+
+(define-map contract-disputes
+  { contract-id: uint }
+  {
+    dispute-id: uint,
+    initiated-by: principal,
+    reason: (string-ascii 200),
+    created-at: uint,
+    voting-deadline: uint,
+    status: (string-ascii 10),
+    resolution: (optional (string-ascii 20))
+  }
+)
+
+(define-map dispute-votes
+  { dispute-id: uint, voter: principal }
+  { vote: (string-ascii 10), voted-at: uint }
+)
+
+(define-map dispute-tallies
+  { dispute-id: uint }
+  { approve-count: uint, reject-count: uint, total-eligible: uint }
+)
+
+(define-read-only (get-dispute (contract-id uint))
+  (map-get? contract-disputes { contract-id: contract-id })
+)
+
+(define-read-only (get-vote (dispute-id uint) (voter principal))
+  (map-get? dispute-votes { dispute-id: dispute-id, voter: voter })
+)
+
+(define-read-only (get-dispute-tally (dispute-id uint))
+  (default-to { approve-count: u0, reject-count: u0, total-eligible: u0 }
+    (map-get? dispute-tallies { dispute-id: dispute-id }))
+)
+
+(define-read-only (is-voting-active (dispute-id uint) (contract-id uint))
+  (match (get-dispute contract-id)
+    dispute-data
+    (and
+      (is-eq (get status dispute-data) "active")
+      (<= stacks-block-height (get voting-deadline dispute-data))
+    )
+    false
+  )
+)
+
+(define-public (raise-dispute (contract-id uint) (reason (string-ascii 200)))
+  (let (
+    (contract-data (unwrap! (get-contract contract-id) err-not-found))
+    (new-dispute-id (+ (var-get dispute-id-nonce) u1))
+    (parties-count (get-contract-parties-count contract-id))
+  )
+    (asserts! (is-party-to-contract contract-id tx-sender) err-unauthorized)
+    (asserts! (is-eq (get status contract-data) "executed") err-invalid-status)
+    (asserts! (is-none (get-dispute contract-id)) err-dispute-already-exists)
+    (asserts! (> (len reason) u0) err-invalid-input)
+    
+    (map-set contract-disputes
+      { contract-id: contract-id }
+      {
+        dispute-id: new-dispute-id,
+        initiated-by: tx-sender,
+        reason: reason,
+        created-at: stacks-block-height,
+        voting-deadline: (+ stacks-block-height u1440),
+        status: "active",
+        resolution: none
+      }
+    )
+    
+    (map-set dispute-tallies
+      { dispute-id: new-dispute-id }
+      { approve-count: u0, reject-count: u0, total-eligible: parties-count }
+    )
+    
+    (var-set dispute-id-nonce new-dispute-id)
+    (ok new-dispute-id)
+  )
+)
+
+(define-public (vote-on-dispute (contract-id uint) (vote (string-ascii 10)))
+  (let (
+    (dispute-data (unwrap! (get-dispute contract-id) err-dispute-not-found))
+    (dispute-id (get dispute-id dispute-data))
+    (current-tally (get-dispute-tally dispute-id))
+  )
+    (asserts! (is-party-to-contract contract-id tx-sender) err-unauthorized)
+    (asserts! (is-voting-active dispute-id contract-id) err-voting-period-ended)
+    (asserts! (is-none (get-vote dispute-id tx-sender)) err-already-voted)
+    (asserts! (or (is-eq vote "approve") (is-eq vote "reject")) err-invalid-input)
+    
+    (map-set dispute-votes
+      { dispute-id: dispute-id, voter: tx-sender }
+      { vote: vote, voted-at: stacks-block-height }
+    )
+    
+    (map-set dispute-tallies
+      { dispute-id: dispute-id }
+      (if (is-eq vote "approve")
+        (merge current-tally { approve-count: (+ (get approve-count current-tally) u1) })
+        (merge current-tally { reject-count: (+ (get reject-count current-tally) u1) })
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-public (resolve-dispute (contract-id uint))
+  (let (
+    (dispute-data (unwrap! (get-dispute contract-id) err-dispute-not-found))
+    (dispute-id (get dispute-id dispute-data))
+    (tally (get-dispute-tally dispute-id))
+    (majority-threshold (/ (get total-eligible tally) u2))
+  )
+    (asserts! (> stacks-block-height (get voting-deadline dispute-data)) err-voting-period-ended)
+    (asserts! (is-eq (get status dispute-data) "active") err-dispute-closed)
+    
+    (let ((resolution (if (> (get approve-count tally) majority-threshold) "upheld" "dismissed")))
+      (map-set contract-disputes
+        { contract-id: contract-id }
+        (merge dispute-data { status: "resolved", resolution: (some resolution) })
+      )
+      (ok resolution)
+    )
   )
 )
