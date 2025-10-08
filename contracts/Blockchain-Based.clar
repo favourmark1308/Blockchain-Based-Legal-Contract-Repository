@@ -600,3 +600,101 @@
     )
   )
 )
+
+
+(define-map contract-deadlines
+  { contract-id: uint, deadline-id: uint }
+  {
+    title: (string-ascii 50),
+    description: (string-ascii 200),
+    deadline-block: uint,
+    responsible-party: principal,
+    is-met: bool,
+    met-at: (optional uint),
+    priority: (string-ascii 10),
+    created-by: principal
+  }
+)
+
+(define-map deadline-counters
+  { contract-id: uint }
+  { count: uint }
+)
+
+(define-read-only (get-deadline (contract-id uint) (deadline-id uint))
+  (map-get? contract-deadlines { contract-id: contract-id, deadline-id: deadline-id })
+)
+
+(define-read-only (get-deadline-count (contract-id uint))
+  (default-to { count: u0 } (map-get? deadline-counters { contract-id: contract-id }))
+)
+
+(define-read-only (is-deadline-passed (contract-id uint) (deadline-id uint))
+  (match (get-deadline contract-id deadline-id)
+    deadline-data (> stacks-block-height (get deadline-block deadline-data))
+    false
+  )
+)
+
+(define-read-only (is-deadline-approaching (contract-id uint) (deadline-id uint) (warning-blocks uint))
+  (match (get-deadline contract-id deadline-id)
+    deadline-data 
+    (and
+      (<= stacks-block-height (get deadline-block deadline-data))
+      (>= stacks-block-height (- (get deadline-block deadline-data) warning-blocks))
+    )
+    false
+  )
+)
+
+(define-public (create-deadline 
+  (contract-id uint)
+  (title (string-ascii 50))
+  (description (string-ascii 200))
+  (deadline-block uint)
+  (responsible-party principal)
+  (priority (string-ascii 10))
+)
+  (let (
+    (contract-data (unwrap! (get-contract contract-id) err-not-found))
+    (current-count (get count (get-deadline-count contract-id)))
+    (new-deadline-id (+ current-count u1))
+  )
+    (asserts! (is-party-to-contract contract-id tx-sender) err-unauthorized)
+    (asserts! (> deadline-block stacks-block-height) err-invalid-input)
+    (asserts! (> (len title) u0) err-invalid-input)
+    
+    (map-set contract-deadlines
+      { contract-id: contract-id, deadline-id: new-deadline-id }
+      {
+        title: title,
+        description: description,
+        deadline-block: deadline-block,
+        responsible-party: responsible-party,
+        is-met: false,
+        met-at: none,
+        priority: priority,
+        created-by: tx-sender
+      }
+    )
+    
+    (map-set deadline-counters
+      { contract-id: contract-id }
+      { count: new-deadline-id }
+    )
+    (ok new-deadline-id)
+  )
+)
+
+(define-public (mark-deadline-met (contract-id uint) (deadline-id uint))
+  (let ((deadline-data (unwrap! (get-deadline contract-id deadline-id) err-not-found)))
+    (asserts! (is-party-to-contract contract-id tx-sender) err-unauthorized)
+    (asserts! (not (get is-met deadline-data)) err-invalid-status)
+    
+    (map-set contract-deadlines
+      { contract-id: contract-id, deadline-id: deadline-id }
+      (merge deadline-data { is-met: true, met-at: (some stacks-block-height) })
+    )
+    (ok true)
+  )
+)
