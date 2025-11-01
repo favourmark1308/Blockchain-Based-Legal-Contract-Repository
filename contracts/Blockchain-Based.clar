@@ -698,3 +698,100 @@
     (ok true)
   )
 )
+
+(define-data-var template-id-nonce uint u0)
+
+(define-map contract-templates
+  { template-id: uint }
+  {
+    name: (string-ascii 50),
+    contract-type: (string-ascii 20),
+    default-jurisdiction: (string-ascii 50),
+    default-expiry-blocks: (optional uint),
+    content-template-hash: (buff 32),
+    creator: principal,
+    is-public: bool,
+    created-at: uint,
+    usage-count: uint
+  }
+)
+
+(define-map template-access
+  { template-id: uint, user: principal }
+  { can-use: bool }
+)
+
+(define-read-only (get-template (template-id uint))
+  (map-get? contract-templates { template-id: template-id })
+)
+
+(define-read-only (can-use-template (template-id uint) (user principal))
+  (match (get-template template-id)
+    template-data
+    (or
+      (get is-public template-data)
+      (is-eq (get creator template-data) user)
+      (match (map-get? template-access { template-id: template-id, user: user })
+        access-data (get can-use access-data)
+        false
+      )
+    )
+    false
+  )
+)
+
+(define-public (create-template
+  (name (string-ascii 50))
+  (contract-type (string-ascii 20))
+  (default-jurisdiction (string-ascii 50))
+  (default-expiry-blocks (optional uint))
+  (content-template-hash (buff 32))
+  (is-public bool)
+)
+  (let ((new-template-id (+ (var-get template-id-nonce) u1)))
+    (asserts! (> (len name) u0) err-invalid-input)
+    
+    (map-set contract-templates
+      { template-id: new-template-id }
+      {
+        name: name,
+        contract-type: contract-type,
+        default-jurisdiction: default-jurisdiction,
+        default-expiry-blocks: default-expiry-blocks,
+        content-template-hash: content-template-hash,
+        creator: tx-sender,
+        is-public: is-public,
+        created-at: stacks-block-height,
+        usage-count: u0
+      }
+    )
+    (var-set template-id-nonce new-template-id)
+    (ok new-template-id)
+  )
+)
+
+(define-public (instantiate-from-template
+  (template-id uint)
+  (title (string-ascii 100))
+  (parties (list 10 principal))
+  (content-hash (buff 32))
+)
+  (let ((template-data (unwrap! (get-template template-id) err-not-found)))
+    (asserts! (can-use-template template-id tx-sender) err-unauthorized)
+    
+    (map-set contract-templates
+      { template-id: template-id }
+      (merge template-data { usage-count: (+ (get usage-count template-data) u1) })
+    )
+    
+    (create-contract
+      (get contract-type template-data)
+      title
+      content-hash
+      parties
+      (get default-jurisdiction template-data)
+      (get default-expiry-blocks template-data)
+      false
+    )
+  )
+)
